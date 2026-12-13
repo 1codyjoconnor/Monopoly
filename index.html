@@ -61,6 +61,12 @@ textarea{min-height:110px;resize:vertical}
 .bal{font-size:30px;font-weight:700;text-align:right}
 .go{margin-top:6px;padding:8px 12px;font-size:15px;background:var(--chip)}
 .lead{box-shadow:0 0 0 3px var(--ink)}
+.pc.out{opacity:.55}
+.pc.out .pname{text-decoration:line-through}
+.winner{background:var(--gain);color:#fff;border-radius:12px;padding:14px;margin:14px 0;font-size:20px;font-weight:700;text-align:center}
+.err{color:var(--red);font-weight:600;margin:8px 0 0}
+.sheet .primary{position:sticky;bottom:0}
+.sheetclose{float:right;background:transparent;font-size:20px;padding:4px 10px}
 .tx{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
 .tx small{display:block;color:var(--muted)}
 .tx.void{opacity:.5;text-decoration:line-through}
@@ -76,7 +82,7 @@ textarea{min-height:110px;resize:vertical}
 .grab{width:44px;height:5px;border-radius:3px;background:var(--line);margin:0 auto 10px}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 .chips button{padding:9px 14px}
-#toast{position:fixed;left:16px;right:16px;bottom:calc(env(safe-area-inset-bottom,0px) + 86px);z-index:40;background:var(--ink);color:var(--board);border-radius:12px;padding:12px 14px;display:none;justify-content:space-between;align-items:center;gap:12px}
+#toast{position:fixed;left:16px;right:16px;top:calc(env(safe-area-inset-top,0px) + 12px);z-index:40;background:var(--ink);color:var(--board);border-radius:12px;padding:12px 14px;display:none;justify-content:space-between;align-items:center;gap:12px}
 #toast.show{display:flex}
 #toast button{background:var(--board);color:var(--ink);padding:6px 12px}
 </style>
@@ -94,7 +100,26 @@ const SUPABASE_KEY = 'sb_publishable_QywdbOS4Eir5Q0HkpWXg6Q_a510duCE';
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const money = n => { n = Number(n) || 0; return (n < 0 ? '-' : '') + '$' + Math.abs(n).toLocaleString('en-US', {maximumFractionDigits: 2}); };
+const money = n => { n = Math.round(Number(n) || 0); return (n < 0 ? '-' : '') + '$' + Math.abs(n).toLocaleString('en-US'); };
+// Whole-dollar validation: returns {value} or {error}. Never flips a negative positive.
+function parseWhole(raw, label) {
+  const v = String(raw ?? '').trim().replace(/[$,]/g, '');
+  if (!v) return {error: 'Enter ' + label};
+  if (/^-/.test(v)) return {error: label[0].toUpperCase() + label.slice(1) + " can't be negative"};
+  if (/\./.test(v)) return {error: 'Use whole dollars only — no cents'};
+  if (!/^\d+$/.test(v)) return {error: 'Enter ' + label + ' as a whole-dollar amount'};
+  const n = parseInt(v, 10);
+  if (!(n > 0)) return {error: label[0].toUpperCase() + label.slice(1) + ' must be more than $0'};
+  return {value: n};
+}
+// Disambiguate duplicate names for display: Sam, Sam (2), Sam (3)… (by seat order)
+function displayName(p) {
+  const same = S.players.filter(q => q.name === p.name).sort((a, b) => a.seat - b.seat);
+  if (same.length < 2) return p.name;
+  const i = same.findIndex(q => q.id === p.id);
+  return i <= 0 ? p.name : p.name + ' (' + (i + 1) + ')';
+}
+const isOut = p => Number(p.balance) <= 0;
 const time = iso => new Date(iso).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random()*16|0; return (c === 'x' ? r : (r&3|8)).toString(16); }));
 const store = {
@@ -137,6 +162,7 @@ function homeHTML() {
       <label for="gn">Players, one name per line</label>
       <textarea id="gn" placeholder="Alex&#10;Sam&#10;Jordan" autocapitalize="words"></textarea>
       <p class="muted" style="margin:6px 0 12px">Whoever starts the game here becomes the banker on this phone.</p>
+      <p class="err" id="createErr" role="alert" hidden></p>
       <button class="primary" style="width:100%" data-a="create">Start game</button>
     </div>
     <div class="card">
@@ -150,13 +176,14 @@ function homeHTML() {
 
 function playerCard(p, rank, tied) {
   const color = COLORS[(p.seat - 1) % COLORS.length];
-  return `<div class="pc${rank === 1 && !tied ? ' lead' : ''}" data-a="${S.banker ? 'playerTx' : ''}" data-id="${p.id}">
+  const out = isOut(p);
+  return `<div class="pc${rank === 1 && !tied && !out ? ' lead' : ''}${out ? ' out' : ''}" data-a="${S.banker ? 'playerTx' : ''}" data-id="${p.id}">
     <div class="band" style="--c:${color}"></div>
     <div class="pcbody">
       <div>
-        <div class="pname">${esc(p.name)}</div>
-        <div class="rank">${rank === 1 ? (tied ? 'Tied for the lead' : 'Leading') : 'No. ' + rank}</div>
-        ${S.banker ? `<button class="go" data-a="go" data-id="${p.id}">Collect GO +${money(S.game.go_salary)}</button>` : ''}
+        <div class="pname">${esc(displayName(p))}</div>
+        <div class="rank">${out ? 'Bankrupt — out' : rank === 1 ? (tied ? 'Tied for the lead' : 'Leading') : 'No. ' + rank}</div>
+        ${S.banker && !out ? `<button class="go" data-a="go" data-id="${p.id}">Collect GO +${money(S.game.go_salary)}</button>` : ''}
       </div>
       <div class="bal">${money(p.balance)}</div>
     </div>
@@ -173,17 +200,20 @@ function gameHTML() {
         <small>${esc(t.description)} at ${time(t.created_at)}${t.voided_at ? ' (undone)' : ''}</small></div>
         <span class="money">${money(t.amount)}</span></div>`).join('')
     : '<p class="muted">No transactions yet. Collect GO or tap Transfer to record the first one.</p>';
+  const alive = ps.filter(p => !isOut(p));
+  const winner = (ps.length >= 2 && alive.length === 1 && S.txs.length) ? alive[0] : null;
   return `<div class="wrap ${S.banker ? 'banker' : ''}">
     <div class="top">
       <div class="row">
         <button class="ghost" data-a="leave">Back</button>
         <span class="badge">${S.banker ? 'Banker' : 'Watching'}</span>
-        <button class="ghost" data-a="share">Share</button>
+        <button class="ghost" data-a="share" title="View-only link for everyone else">Share watch link</button>
       </div>
       <h1>${esc(g.title)}</h1>
       <div class="roominfo"><span class="roomcode">${esc(g.room_code)}</span><span class="muted">${money(total)} in play</span></div>
-      ${S.banker ? '<button class="ghost" data-a="bankerLink" style="padding-left:0">Copy banker link (to switch phones)</button>' : ''}
+      ${S.banker ? '<button class="ghost" data-a="bankerLink" style="padding-left:0">Copy banker link — full control (switch phones)</button>' : ''}
     </div>
+    ${winner ? `<div class="winner">🏆 ${esc(displayName(winner))} wins with ${money(winner.balance)}!</div>` : ''}
     <section>${ps.map(p => playerCard(p, 1 + ps.filter(q => q.balance > p.balance).length, ps.filter(q => q.balance === ps[0].balance).length > 1)).join('')}</section>
     <h3>History</h3>
     ${hist}
@@ -196,11 +226,17 @@ function renderScreen() { $('#screen').innerHTML = S.view === 'home' ? homeHTML(
 function renderSheet() {
   const el = $('#sheet');
   if (!sheet) { el.innerHTML = ''; return; }
+  // Preserve focus + caret so re-renders (presets, quick-add) don't interrupt typing.
+  const ae = document.activeElement;
+  const focusId = ae && el.contains(ae) ? ae.id : null;
+  const selStart = focusId && ae.selectionStart != null ? ae.selectionStart : null;
+  const selEnd = focusId && ae.selectionEnd != null ? ae.selectionEnd : null;
   const opt = sel => `<option value="bank"${sel === 'bank' ? ' selected' : ''}>Bank</option>` +
-    S.players.map(p => `<option value="${p.id}"${sel === p.id ? ' selected' : ''}>${esc(p.name)} (${money(p.balance)})</option>`).join('');
+    S.players.map(p => `<option value="${p.id}"${sel === p.id ? ' selected' : ''}>${esc(displayName(p))}${isOut(p) ? ' — bankrupt' : ''} (${money(p.balance)})</option>`).join('');
   el.innerHTML = `<div class="scrim" data-a="closeSheet"></div>
   <div class="sheet" role="dialog" aria-label="New transaction">
     <div class="grab"></div>
+    <button class="sheetclose" data-a="closeSheet" aria-label="Close">✕</button>
     <h2>New transaction</h2>
     <div class="chips">
       <button data-a="preset" data-p="rent">Rent</button>
@@ -210,12 +246,16 @@ function renderSheet() {
     <label for="sf">From</label><select id="sf">${opt(sheet.from)}</select>
     <label for="st">To</label><select id="st">${opt(sheet.to)}</select>
     <label for="sa">Amount</label>
-    <input id="sa" inputmode="decimal" autocomplete="off" placeholder="0" value="${esc(sheet.amount)}">
+    <input id="sa" inputmode="numeric" autocomplete="off" placeholder="0" value="${esc(sheet.amount)}">
     <div class="chips">${[10, 20, 50, 100, 200, 500].map(v => `<button data-a="addAmt" data-v="${v}">+${v}</button>`).join('')}<button data-a="clearAmt">Clear</button></div>
     <label for="sd">Note</label>
     <input id="sd" autocomplete="off" placeholder="Rent, tax, trade" value="${esc(sheet.desc)}">
     <button class="primary" style="width:100%;margin-top:16px;font-size:19px" data-a="submit" ${sheet.sending ? 'disabled' : ''}>Send ${Number(sheet.amount) > 0 ? money(sheet.amount) : ''}</button>
   </div>`;
+  if (focusId) {
+    const n = document.getElementById(focusId);
+    if (n) { n.focus(); if (selStart != null && n.setSelectionRange) { try { n.setSelectionRange(selStart, selEnd); } catch (e) {} } }
+  }
 }
 
 /* ---------- data ---------- */
@@ -230,7 +270,10 @@ async function load() {
   ]);
   if (p.data) S.players = p.data;
   if (t.data) S.txs = t.data;
-  if (S.view === 'game') renderScreen();
+  // While the transfer sheet is open, update data silently — re-rendering
+  // behind it can drop keyboard focus mid-typing on mobile. The screen
+  // re-renders when the sheet closes (see closeSheet / submit).
+  if (S.view === 'game' && !sheet) renderScreen();
 }
 function refreshSoon() { clearTimeout(refreshTimer); refreshTimer = setTimeout(load, 150); }
 
@@ -300,7 +343,7 @@ async function undoLast(silent) {
 
 document.addEventListener('input', e => {
   if (!sheet) return;
-  if (e.target.id === 'sa') sheet.amount = e.target.value.replace(/[^0-9.]/g, '');
+  if (e.target.id === 'sa') sheet.amount = e.target.value; // validated on Send; don't strip '-' (that flipped negatives positive)
   if (e.target.id === 'sd') sheet.desc = e.target.value;
 });
 document.addEventListener('change', e => {
@@ -318,12 +361,18 @@ document.addEventListener('click', async e => {
     switch (a) {
       case 'create': {
         const names = $('#gn').value.split('\n').map(s => s.trim()).filter(Boolean);
-        if (names.length < 2) return toast('Add at least two players, one name per line');
-        const cash = parseFloat($('#gc').value) || 1500, go = parseFloat($('#gg').value) || 200;
+        const errEl = $('#createErr');
+        const showErr = m => { if (errEl) { errEl.textContent = m; errEl.hidden = false; } toast(m); };
+        if (errEl) errEl.hidden = true;
+        if (names.length < 2) return showErr('Add at least two players, one name per line');
+        const cashR = parseWhole($('#gc').value, 'starting cash');
+        if (cashR.error) return showErr(cashR.error);
+        const goR = parseWhole($('#gg').value, 'GO salary');
+        if (goR.error) return showErr(goR.error);
         el.disabled = true;
-        const {data, error} = await sb.rpc('create_game', {p_title: $('#gt').value, p_starting_cash: cash, p_go_salary: go, p_names: names});
+        const {data, error} = await sb.rpc('create_game', {p_title: $('#gt').value, p_starting_cash: cashR.value, p_go_salary: goR.value, p_names: names});
         el.disabled = false;
-        if (error) return toast(error.message);
+        if (error) return showErr(/constraint|violates/i.test(error.message) ? 'Check starting cash and GO salary — both must be whole dollars above $0' : error.message);
         store.set('mb_token_' + data[0].code, data[0].token);
         await openGame(data[0].code);
         break;
@@ -335,7 +384,7 @@ document.addEventListener('click', async e => {
         const url = location.origin + location.pathname + '?room=' + S.game.room_code;
         const text = `Watch our Monopoly game live. Room code ${S.game.room_code}`;
         if (navigator.share) { try { await navigator.share({title: S.game.title, text, url}); } catch (e) {} }
-        else { try { await navigator.clipboard.writeText(url); toast('Link copied'); } catch (e) { toast(url); } }
+        else { try { await navigator.clipboard.writeText(url); toast('Watch link copied (view only)'); } catch (e) { toast(url); } }
         break;
       }
       case 'bankerLink': {
@@ -346,7 +395,7 @@ document.addEventListener('click', async e => {
       }
       case 'playerTx': if (S.banker && id) openSheet(id, 'bank'); break;
       case 'newTx': openSheet(); break;
-      case 'closeSheet': sheet = null; renderSheet(); break;
+      case 'closeSheet': sheet = null; renderSheet(); renderScreen(); break;
       case 'preset': {
         const p = el.dataset.p;
         if (p === 'rent') {
@@ -366,11 +415,25 @@ document.addEventListener('click', async e => {
       case 'clearAmt': sheet.amount = ''; renderSheet(); break;
       case 'submit': {
         if (sheet.sending) return;
-        const amt = parseFloat(sheet.amount);
-        if (!(amt > 0)) return toast('Enter an amount');
+        const amtR = parseWhole(sheet.amount, 'an amount');
+        if (amtR.error) return toast(amtR.error);
+        let amt = amtR.value;
         if (sheet.from === sheet.to) return toast('Pick two different parties');
+        let desc = sheet.desc || 'Transfer';
+        // Bankruptcy: payer can't cover it — offer pay-everything-and-go-out.
+        if (sheet.from !== 'bank') {
+          const payer = ps.find(p => p.id === sheet.from);
+          const bal = payer ? Math.round(Number(payer.balance) || 0) : 0;
+          if (payer && bal <= 0) return toast(displayName(payer) + ' is bankrupt and has no money to pay');
+          if (payer && amt > bal) {
+            const payee = sheet.to === 'bank' ? 'the bank' : displayName(ps.find(p => p.id === sheet.to) || {name: 'them'});
+            if (!confirm(displayName(payer) + ' only has ' + money(bal) + ' and owes ' + money(amt) + '.\n\nPay all ' + money(bal) + ' to ' + payee + ' and go bankrupt?')) return;
+            amt = bal;
+            desc = desc + ' (bankruptcy)';
+          }
+        }
         sheet.sending = true; renderSheet();
-        const err = await runTransfer(sheet.from, sheet.to, amt, sheet.desc || 'Transfer', sheet.client);
+        const err = await runTransfer(sheet.from, sheet.to, amt, desc, sheet.client);
         if (err) { sheet.sending = false; renderSheet(); return toast(err.message); }
         sheet = null; renderSheet();
         await load();
@@ -379,6 +442,8 @@ document.addEventListener('click', async e => {
       }
       case 'go': {
         e.stopPropagation();
+        const gp = ps.find(p => p.id === id);
+        if (gp && isOut(gp)) return toast(displayName(gp) + ' is bankrupt — no GO salary');
         el.disabled = true;
         const err = await runTransfer('bank', id, S.game.go_salary, 'Passed GO', uuid());
         el.disabled = false;
@@ -401,6 +466,7 @@ document.addEventListener('click', async e => {
   } catch (err) { toast('Something went wrong: ' + (err.message || err)); }
 });
 
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheet) { sheet = null; renderSheet(); renderScreen(); } });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.view === 'game') load(); });
 
 /* ---------- start ---------- */
