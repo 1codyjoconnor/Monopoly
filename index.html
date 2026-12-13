@@ -82,14 +82,30 @@ textarea{min-height:110px;resize:vertical}
 .grab{width:44px;height:5px;border-radius:3px;background:var(--line);margin:0 auto 10px}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 .chips button{padding:9px 14px}
-#toast{position:fixed;left:16px;right:16px;top:calc(env(safe-area-inset-top,0px) + 12px);z-index:40;background:var(--ink);color:var(--board);border-radius:12px;padding:12px 14px;display:none;justify-content:space-between;align-items:center;gap:12px}
+/* Toast sits below the game header row (Back / Banker / Share) so it never
+   covers those controls, and lets taps pass through except on its button.
+   It stays at the top, so it cannot cover the sheet's Send button either. */
+#toast{position:fixed;left:16px;right:16px;max-width:528px;margin:0 auto;top:calc(env(safe-area-inset-top,0px) + 64px);z-index:40;background:var(--ink);color:var(--board);border-radius:12px;padding:12px 14px;display:none;justify-content:space-between;align-items:center;gap:12px;pointer-events:none;box-shadow:0 6px 24px rgba(0,0,0,.25)}
 #toast.show{display:flex}
-#toast button{background:var(--board);color:var(--ink);padding:6px 12px}
+#toast button{background:var(--board);color:var(--ink);padding:6px 12px;pointer-events:auto}
+/* in-app dialog (replaces native confirm/prompt, which some browsers suppress) */
+.dialog-wrap{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto}
+.dialog-scrim{position:fixed;inset:0;background:rgba(0,0,0,.5)}
+.dialog{position:relative;width:min(440px,100%);max-height:calc(100dvh - 32px);overflow:auto;background:var(--sheet);border:1px solid var(--line);border-radius:20px;padding:20px;box-shadow:0 12px 40px rgba(0,0,0,.35);animation:pop .16s ease-out}
+@keyframes pop{from{transform:scale(.96) translateY(8px);opacity:.4}to{transform:none;opacity:1}}
+@media (prefers-reduced-motion: reduce){.dialog{animation:none}}
+.dialog h2{margin:0 0 8px}
+.dialog-msg{margin:0;color:var(--muted);white-space:pre-line;overflow-wrap:anywhere}
+.dialog label{margin-top:14px}
+.dialog-actions{display:flex;gap:10px;margin-top:18px}
+.dialog-actions button{flex:1;padding:14px 12px;font-size:17px}
+.confirm-safe{background:var(--ink);color:var(--board)}
 </style>
 </head>
 <body>
 <div id="screen"></div>
 <div id="sheet"></div>
+<div id="dialog"></div>
 <div id="toast"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
@@ -140,6 +156,66 @@ function toast(msg, action) {
   t.classList.add('show');
   clearTimeout(toast.t);
   toast.t = setTimeout(() => t.classList.remove('show'), action ? 6500 : 3500);
+}
+
+/* ---------- in-app dialog ----------
+   Replaces native confirm/prompt dialogs, which some browsers suppress.
+   Lives in its own #dialog node: renderScreen/renderSheet and the poll
+   never re-render it, so an open dialog (and its input focus) survives
+   background refreshes. Resolves true/value on confirm, null on cancel.
+   opts.onConfirm may return false to keep the dialog open (validation,
+   failed copy), or a value to resolve with. */
+let dlg = null;
+function openDialog(opts) {
+  if (dlg) return Promise.resolve(null);
+  return new Promise(resolve => {
+    dlg = {...opts, resolve, returnFocus: document.activeElement};
+    const input = opts.input ? `
+      <label for="dialogInput">${esc(opts.input.label)}</label>
+      <input id="dialogInput" value="${esc(opts.input.value || '')}" placeholder="${esc(opts.input.placeholder || '')}"
+        ${opts.input.readonly ? 'readonly' : ''} autocomplete="off" autocapitalize="${opts.input.readonly ? 'off' : 'words'}">
+      <p class="err" id="dialogErr" role="alert" hidden></p>` : '';
+    $('#dialog').innerHTML = `<div class="dialog-wrap">
+      <div class="dialog-scrim" data-a="dialogCancel"></div>
+      <div class="dialog" role="${opts.destructive ? 'alertdialog' : 'dialog'}" aria-modal="true" aria-labelledby="dialogTitle" aria-describedby="dialogMsg">
+        <h2 id="dialogTitle">${esc(opts.title)}</h2>
+        <p class="dialog-msg" id="dialogMsg">${esc(opts.message)}</p>
+        ${input}
+        <div class="dialog-actions">
+          <button id="dialogCancelBtn" data-a="dialogCancel">${esc(opts.cancelLabel || 'Cancel')}</button>
+          <button id="dialogConfirmBtn" class="${opts.destructive ? 'primary' : 'confirm-safe'}" data-a="dialogConfirm">${esc(opts.confirmLabel)}</button>
+        </div>
+      </div>
+    </div>`;
+    // Prompts focus the input (selecting any prefilled text); destructive
+    // confirms focus Cancel so an accidental Enter/Space can't fire them.
+    const focusEl = opts.input ? $('#dialogInput') : $('#dialogCancelBtn');
+    if (focusEl) { focusEl.focus(); if (opts.input && focusEl.select) focusEl.select(); }
+  });
+}
+function dialogError(msg) {
+  const e = $('#dialogErr');
+  if (e) { e.textContent = msg; e.hidden = false; }
+  const i = $('#dialogInput');
+  if (i) { i.focus(); i.select(); }
+}
+function closeDialog(value) {
+  if (!dlg) return;
+  const {resolve, returnFocus} = dlg;
+  dlg = null;
+  $('#dialog').innerHTML = '';
+  if (returnFocus && document.contains(returnFocus)) { try { returnFocus.focus(); } catch (e) {} }
+  resolve(value);
+}
+async function confirmDialog() {
+  if (!dlg || dlg.busy) return;
+  if (!dlg.onConfirm) return closeDialog(true);
+  dlg.busy = true;
+  try {
+    const r = await dlg.onConfirm();
+    if (r === false) { if (dlg) dlg.busy = false; return; } // keep open
+    closeDialog(r === undefined ? true : r);
+  } catch (e) { if (dlg) dlg.busy = false; }
 }
 
 /* ---------- views ---------- */
@@ -270,10 +346,11 @@ async function load() {
   ]);
   if (p.data) S.players = p.data;
   if (t.data) S.txs = t.data;
-  // While the transfer sheet is open, update data silently — re-rendering
-  // behind it can drop keyboard focus mid-typing on mobile. The screen
-  // re-renders when the sheet closes (see closeSheet / submit).
-  if (S.view === 'game' && !sheet) renderScreen();
+  // While the transfer sheet or a dialog is open, update data silently —
+  // re-rendering behind them can drop keyboard focus mid-typing on mobile
+  // (the dialog itself lives in #dialog and is never re-rendered). The
+  // screen re-renders when the sheet/dialog closes.
+  if (S.view === 'game' && !sheet && !dlg) renderScreen();
 }
 function refreshSoon() { clearTimeout(refreshTimer); refreshTimer = setTimeout(load, 150); }
 
@@ -334,7 +411,16 @@ async function runTransfer(from, to, amount, desc, client) {
 async function undoLast(silent) {
   const last = S.txs.find(t => !t.voided_at);
   if (!last) return toast('Nothing to undo');
-  if (!silent && !confirm(`Undo ${last.description}: ${last.from_name} to ${last.to_name}, ${money(last.amount)}?`)) return;
+  if (!silent) {
+    const ok = await openDialog({
+      title: 'Undo last transaction?',
+      message: `${last.description}: ${last.from_name} to ${last.to_name}, ${money(last.amount)}.\n\nBalances will go back to before this transaction.`,
+      confirmLabel: 'Undo transaction', destructive: true
+    });
+    if (!ok) return;
+    const cur = S.txs.find(t => !t.voided_at);
+    if (!cur || cur.id !== last.id) { renderScreen(); return toast('History changed while you were confirming — review it and tap Undo again'); }
+  }
   const {data, error} = await sb.rpc('undo_last', {p_room: S.game.room_code, p_token: tok()});
   if (error) return toast(error.message);
   await load();
@@ -390,7 +476,24 @@ document.addEventListener('click', async e => {
       case 'bankerLink': {
         const url = location.origin + location.pathname + '?room=' + S.game.room_code + '#b=' + tok();
         try { await navigator.clipboard.writeText(url); toast('Banker link copied. Open it on another phone to take over the bank.'); }
-        catch (e) { prompt('Copy this banker link', url); }
+        catch (e) {
+          await openDialog({
+            title: 'Copy banker link',
+            message: 'This link gives full banker control — only open it on a phone that should run the bank.\n\nTap Copy link, or press and hold the link to copy it manually.',
+            confirmLabel: 'Copy link', cancelLabel: 'Close',
+            input: {label: 'Banker link', value: url, readonly: true},
+            onConfirm: async () => {
+              try {
+                await navigator.clipboard.writeText(url);
+                toast('Banker link copied. Open it on another phone to take over the bank.');
+                return true;
+              } catch (e2) {
+                dialogError('Copy did not work here — the link is selected, so copy it manually, then tap Close.');
+                return false; // keep open with the text selected
+              }
+            }
+          });
+        }
         break;
       }
       case 'playerTx': if (S.banker && id) openSheet(id, 'bank'); break;
@@ -427,7 +530,14 @@ document.addEventListener('click', async e => {
           if (payer && bal <= 0) return toast(displayName(payer) + ' is bankrupt and has no money to pay');
           if (payer && amt > bal) {
             const payee = sheet.to === 'bank' ? 'the bank' : displayName(ps.find(p => p.id === sheet.to) || {name: 'them'});
-            if (!confirm(displayName(payer) + ' only has ' + money(bal) + ' and owes ' + money(amt) + '.\n\nPay all ' + money(bal) + ' to ' + payee + ' and go bankrupt?')) return;
+            const ok = await openDialog({
+              title: displayName(payer) + ' goes bankrupt?',
+              message: displayName(payer) + ' only has ' + money(bal) + ' and owes ' + money(amt) + '.\n\nPay all ' + money(bal) + ' to ' + payee + ' and go bankrupt? Cancel keeps this transfer open so you can change it.',
+              confirmLabel: 'Pay ' + money(bal) + ' & go bankrupt', destructive: true
+            });
+            if (!ok) return; // sheet stays open, untouched
+            const balNow = Math.round(Number((S.players.find(p => p.id === payer.id) || {}).balance) || 0);
+            if (balNow !== bal) return toast(displayName(payer) + "'s balance changed to " + money(balNow) + ' while you were confirming — review the amount and send again');
             amt = bal;
             desc = desc + ' (bankruptcy)';
           }
@@ -455,18 +565,45 @@ document.addEventListener('click', async e => {
       case 'undo': await undoLast(false); break;
       case 'undoQuick': await undoLast(true); break;
       case 'addPlayer': {
-        const name = prompt('New player name');
-        if (!name || !name.trim()) return;
+        const name = await openDialog({
+          title: 'Add player',
+          message: 'They join with the starting cash for this game.',
+          confirmLabel: 'Add player',
+          input: {label: 'New player name', placeholder: 'Name'},
+          onConfirm: () => {
+            const v = $('#dialogInput').value.trim();
+            if (!v) { dialogError('Enter a name for the new player'); return false; }
+            return v;
+          }
+        });
+        if (!name) return;
         const {error} = await sb.rpc('add_player', {p_room: S.game.room_code, p_token: tok(), p_name: name});
         if (error) return toast(error.message);
-        await load(); toast(name.trim() + ' joined the game');
+        await load(); toast(name + ' joined the game');
         break;
       }
+      case 'dialogCancel': closeDialog(null); break;
+      case 'dialogConfirm': await confirmDialog(); break;
     }
   } catch (err) { toast('Something went wrong: ' + (err.message || err)); }
 });
 
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheet) { sheet = null; renderSheet(); renderScreen(); } });
+document.addEventListener('keydown', e => {
+  if (dlg) {
+    if (e.key === 'Escape') { e.preventDefault(); closeDialog(null); }
+    else if (e.key === 'Enter' && e.target.id === 'dialogInput') { e.preventDefault(); confirmDialog(); }
+    else if (e.key === 'Tab') {
+      const els = [...document.querySelectorAll('#dialog button, #dialog input')].filter(x => !x.disabled);
+      if (!els.length) return;
+      const first = els[0], lastEl = els[els.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); lastEl.focus(); }
+      else if (!e.shiftKey && document.activeElement === lastEl) { e.preventDefault(); first.focus(); }
+      else if (!els.includes(document.activeElement)) { e.preventDefault(); first.focus(); }
+    }
+    return; // a dialog keypress never closes the sheet underneath it
+  }
+  if (e.key === 'Escape' && sheet) { sheet = null; renderSheet(); renderScreen(); }
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.view === 'game') load(); });
 
 /* ---------- start ---------- */
